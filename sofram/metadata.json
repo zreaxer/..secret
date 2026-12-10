@@ -1,0 +1,6 @@
+{
+  "name": "Sofram",
+  "description": "Türkiye market zincirlerindeki güncel gıda fiyatlarıyla kahvaltı, öğle ve akşam yemekleri için bütçe dostu tarif ve alışveriş planlayıcı.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,194 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Global Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidMarketId(marketId) {
+      return marketId is string
+        && marketId.size() >= 2
+        && marketId.size() <= 32
+        && marketId in ['bim', 'a101', 'sok', 'migros', 'carrefoursa', 'tarim_kredi', 'hakmar', 'kim', 'snowy'];
+    }
+
+    function isValidCityId(cityId) {
+      return cityId is string
+        && cityId.size() >= 2
+        && cityId.size() <= 40
+        && cityId.matches('^[a-z0-9_\\-]+$');
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'selectedMarketId',
+          'selectedCityId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'photoURL',
+          'selectedMarketId',
+          'selectedCityId',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 200
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 500))
+        && isValidMarketId(data.selectedMarketId)
+        && isValidCityId(data.selectedCityId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBasketItem(data, userId) {
+      return data.keys().hasAll([
+          'ownerId',
+          'name',
+          'amount',
+          'selectedMarket',
+          'estimatedPriceTry',
+          'packageSize',
+          'checked',
+          'quantity',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId',
+          'name',
+          'amount',
+          'recipeTitle',
+          'selectedMarket',
+          'estimatedPriceTry',
+          'packageSize',
+          'checked',
+          'quantity',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 160
+        && data.amount is string
+        && data.amount.size() >= 1
+        && data.amount.size() <= 80
+        && (!('recipeTitle' in data) || (data.recipeTitle is string && data.recipeTitle.size() <= 140))
+        && data.selectedMarket is string
+        && data.selectedMarket.size() >= 2
+        && data.selectedMarket.size() <= 60
+        && (data.estimatedPriceTry is int || data.estimatedPriceTry is float)
+        && data.estimatedPriceTry >= 0
+        && data.estimatedPriceTry <= 100000
+        && data.packageSize is string
+        && data.packageSize.size() >= 1
+        && data.packageSize.size() <= 60
+        && data.checked is bool
+        && data.quantity is int
+        && data.quantity >= 1
+        && data.quantity <= 99
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. User Profile Collection (Private PII + Market/City Preferences)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update market or city preference
+          incoming().diff(existing()).affectedKeys().hasOnly(['selectedMarketId', 'selectedCityId', 'updatedAt']) ||
+          // Action: Sync Google profile metadata on sign-in
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt'])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // 5. User Shopping Basket Subcollection (Master Gate checks parent /users/{userId})
+      match /basket/{itemId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(itemId);
+        allow list: if isOwner(userId) && isValidId(userId) && existing().ownerId == request.auth.uid;
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidBasketItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidBasketItem(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            // Action: Toggle purchased checkbox
+            incoming().diff(existing()).affectedKeys().hasOnly(['checked', 'updatedAt']) ||
+            // Action: Increment or decrement quantity
+            incoming().diff(existing()).affectedKeys().hasOnly(['quantity', 'updatedAt']) ||
+            // Action: Refresh item details or price
+            incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'recipeTitle', 'selectedMarket', 'estimatedPriceTry', 'packageSize', 'quantity', 'updatedAt'])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(itemId);
+      }
+    }
+  }
+}
